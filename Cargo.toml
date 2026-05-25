@@ -2,11 +2,11 @@
 name = "agent-context-slice"
 version = "0.1.0"
 edition = "2021"
-description = "Score and select the most relevant LLM messages for a context window"
+description = "Extract a bounded context slice from a long LLM conversation history"
 license = "MIT"
 repository = "https://github.com/MukundaKatta/agent-context-slice-rs"
-keywords = ["agent", "context", "llm", "relevance", "messages"]
-categories = ["api-bindings"]
+keywords = ["llm", "context", "conversation", "agent", "window"]
+categories = ["text-processing"]
 exclude = ["target/*", ".github/*", "*.log"]
 
 [dependencies]

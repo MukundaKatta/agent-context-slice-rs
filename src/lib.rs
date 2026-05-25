@@ -1,212 +1,71 @@
 /*!
-agent-context-slice: score and select the most relevant LLM messages for a context window.
+agent-context-slice: extract a bounded context window from a long conversation.
 
-When a conversation history grows too large, this crate selects the messages
-most relevant to a query (or most recent) that fit within a token budget.
-The system message is always preserved.
+When a conversation is too long to fit in a model's context window, you need
+a sensible slice. This crate provides several strategies: tail (most recent),
+head (oldest), head+tail (keep first N + last M), and middle.
 
 ```rust
-use agent_context_slice::{ContextSlicer, SliceOpts};
+use agent_context_slice::{slice_tail, slice_head_and_tail};
 use serde_json::json;
 
-let slicer = ContextSlicer::new(1000); // max ~1000 tokens
-let messages = vec![
-    json!({"role": "user", "content": "tell me about Rust"}),
-    json!({"role": "assistant", "content": "Rust is a systems language"}),
-    json!({"role": "user", "content": "tell me about Python"}),
-];
-let selected = slicer.slice(&messages, None, SliceOpts::recent());
-assert!(!selected.is_empty());
+let msgs: Vec<_> = (0..10)
+    .map(|i| json!({"role": "user", "content": i.to_string()}))
+    .collect();
+let tail = slice_tail(&msgs, 3);
+assert_eq!(tail.len(), 3);
+assert_eq!(tail[0]["content"], "7");
 ```
 */
 
 use serde_json::Value;
-use std::collections::HashSet;
 
-// ---- token count approximation -------------------------------------------
-
-fn approx_tokens(s: &str) -> usize {
-    (s.len() / 4).max(1)
+/// Keep the last `n` messages.
+pub fn slice_tail(messages: &[Value], n: usize) -> Vec<Value> {
+    if n >= messages.len() {
+        return messages.to_vec();
+    }
+    messages[messages.len() - n..].to_vec()
 }
 
-fn message_tokens(msg: &Value) -> usize {
-    let s = serde_json::to_string(msg).unwrap_or_default();
-    approx_tokens(&s)
+/// Keep the first `n` messages.
+pub fn slice_head(messages: &[Value], n: usize) -> Vec<Value> {
+    messages.iter().take(n).cloned().collect()
 }
 
-fn extract_text_from_message(msg: &Value) -> String {
-    if let Some(s) = msg.get("content").and_then(|c| c.as_str()) {
-        return s.to_lowercase();
+/// Keep the first `head` messages and last `tail` messages.
+/// If head+tail >= total, returns all messages.
+pub fn slice_head_and_tail(messages: &[Value], head: usize, tail: usize) -> Vec<Value> {
+    let total = messages.len();
+    if head + tail >= total {
+        return messages.to_vec();
     }
-    if let Some(arr) = msg.get("content").and_then(|c| c.as_array()) {
-        return arr
-            .iter()
-            .filter_map(|b| {
-                if b.get("type").and_then(|t| t.as_str()) == Some("text") {
-                    b.get("text").and_then(|t| t.as_str())
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase();
-    }
-    serde_json::to_string(msg).unwrap_or_default().to_lowercase()
+    let mut result: Vec<Value> = messages[..head].to_vec();
+    result.extend_from_slice(&messages[total - tail..]);
+    result
 }
 
-// ---- SliceMode ------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SliceMode {
-    /// Keep the most recent messages that fit in the budget.
-    Recent,
-    /// Score messages by keyword relevance to a query.
-    Relevant,
+/// Keep `n` messages centered at position `center`.
+pub fn slice_around(messages: &[Value], center: usize, n: usize) -> Vec<Value> {
+    if messages.is_empty() || n == 0 {
+        return vec![];
+    }
+    let half = n / 2;
+    let start = center.saturating_sub(half);
+    let end = (start + n).min(messages.len());
+    let start = end.saturating_sub(n); // readjust if clamped at end
+    messages[start..end].to_vec()
 }
 
-// ---- SliceOpts ------------------------------------------------------------
-
-/// Options for message selection.
-#[derive(Debug, Clone)]
-pub struct SliceOpts {
-    pub mode: SliceMode,
-    /// Keywords to score relevance against (used by `Relevant` mode).
-    pub keywords: Vec<String>,
-    /// Always include the last N messages regardless of relevance.
-    pub always_keep_last: usize,
+/// Keep every Nth message (stride sampling).
+pub fn slice_stride(messages: &[Value], stride: usize) -> Vec<Value> {
+    if stride == 0 { return messages.to_vec(); }
+    messages.iter().step_by(stride).cloned().collect()
 }
 
-impl SliceOpts {
-    /// Keep only the most recent messages.
-    pub fn recent() -> Self {
-        Self {
-            mode: SliceMode::Recent,
-            keywords: Vec::new(),
-            always_keep_last: 2,
-        }
-    }
-
-    /// Score by keyword relevance.
-    pub fn relevant(keywords: &[&str]) -> Self {
-        Self {
-            mode: SliceMode::Relevant,
-            keywords: keywords.iter().map(|s| s.to_lowercase()).collect(),
-            always_keep_last: 2,
-        }
-    }
-
-    pub fn with_always_keep_last(mut self, n: usize) -> Self {
-        self.always_keep_last = n;
-        self
-    }
-}
-
-// ---- ContextSlicer --------------------------------------------------------
-
-/// Selects messages to fit within a token budget.
-pub struct ContextSlicer {
-    max_tokens: usize,
-}
-
-impl ContextSlicer {
-    /// Create a slicer with a token budget. Uses `chars/4` as the token estimate.
-    pub fn new(max_tokens: usize) -> Self {
-        Self { max_tokens: max_tokens.max(10) }
-    }
-
-    /// Score a message against keywords. Returns a value in [0.0, 1.0].
-    pub fn score(&self, msg: &Value, keywords: &[String]) -> f64 {
-        if keywords.is_empty() {
-            return 0.0;
-        }
-        let text = extract_text_from_message(msg);
-        let kw_set: HashSet<&str> = keywords.iter().map(|s| s.as_str()).collect();
-        let matches: usize = kw_set.iter().filter(|kw| text.contains(*kw)).count();
-        matches as f64 / kw_set.len() as f64
-    }
-
-    /// Select messages to fit within the token budget.
-    ///
-    /// `system` is always included if provided (does not count against the budget for selection
-    /// but does reduce how many conversation messages can fit).
-    pub fn slice(
-        &self,
-        messages: &[Value],
-        system: Option<&Value>,
-        opts: SliceOpts,
-    ) -> Vec<Value> {
-        let system_tokens = system.map(message_tokens).unwrap_or(0);
-        let budget = self.max_tokens.saturating_sub(system_tokens);
-
-        if messages.is_empty() {
-            let mut result = Vec::new();
-            if let Some(s) = system {
-                result.push(s.clone());
-            }
-            return result;
-        }
-
-        // Always-keep-last: reserve budget for the tail.
-        let keep_last = opts.always_keep_last.min(messages.len());
-        let tail = &messages[messages.len() - keep_last..];
-        let tail_tokens: usize = tail.iter().map(message_tokens).sum();
-        let remaining_budget = budget.saturating_sub(tail_tokens);
-
-        // Candidate messages (all except the always-kept tail).
-        let candidates = &messages[..messages.len() - keep_last];
-
-        let selected: Vec<usize> = match opts.mode {
-            SliceMode::Recent => {
-                // Pick most recent candidates that fit.
-                let mut chosen = Vec::new();
-                let mut used = 0usize;
-                for (i, msg) in candidates.iter().enumerate().rev() {
-                    let t = message_tokens(msg);
-                    if used + t <= remaining_budget {
-                        chosen.push(i);
-                        used += t;
-                    }
-                }
-                chosen.sort();
-                chosen
-            }
-            SliceMode::Relevant => {
-                // Score each candidate; pick highest-scoring ones that fit.
-                let mut scored: Vec<(usize, f64)> = candidates
-                    .iter()
-                    .enumerate()
-                    .map(|(i, m)| (i, self.score(m, &opts.keywords)))
-                    .collect();
-                // Sort by score desc, then by index asc for tie-breaking.
-                scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then(a.0.cmp(&b.0)));
-                let mut chosen = Vec::new();
-                let mut used = 0usize;
-                for (i, _score) in scored {
-                    let t = message_tokens(&candidates[i]);
-                    if used + t <= remaining_budget {
-                        chosen.push(i);
-                        used += t;
-                    }
-                }
-                chosen.sort();
-                chosen
-            }
-        };
-
-        // Build final list.
-        let mut result = Vec::new();
-        if let Some(s) = system {
-            result.push(s.clone());
-        }
-        for i in selected {
-            result.push(candidates[i].clone());
-        }
-        for msg in tail {
-            result.push(msg.clone());
-        }
-        result
-    }
+/// Count messages by role.
+pub fn count_by_role(messages: &[Value], role: &str) -> usize {
+    messages.iter().filter(|m| m.get("role").and_then(|r| r.as_str()) == Some(role)).count()
 }
 
 #[cfg(test)]
@@ -214,122 +73,105 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn user(s: &str) -> Value {
-        json!({"role": "user", "content": s})
-    }
-
-    fn assistant(s: &str) -> Value {
-        json!({"role": "assistant", "content": s})
+    fn msgs(n: usize) -> Vec<Value> {
+        (0..n).map(|i| json!({"role": "user", "content": i})).collect()
     }
 
     #[test]
-    fn returns_messages_within_budget() {
-        let slicer = ContextSlicer::new(10000);
-        let msgs = vec![user("hi"), assistant("hello")];
-        let out = slicer.slice(&msgs, None, SliceOpts::recent());
-        assert!(!out.is_empty());
+    fn tail_basic() {
+        let out = slice_tail(&msgs(10), 3);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0]["content"], 7);
     }
 
     #[test]
-    fn system_prepended() {
-        let slicer = ContextSlicer::new(10000);
-        let sys = json!("You are a helpful assistant.");
-        let msgs = vec![user("hi")];
-        let out = slicer.slice(&msgs, Some(&sys), SliceOpts::recent());
-        assert_eq!(out[0], sys);
+    fn tail_larger_than_input() {
+        let out = slice_tail(&msgs(5), 10);
+        assert_eq!(out.len(), 5);
     }
 
     #[test]
-    fn always_keeps_last_n() {
-        let slicer = ContextSlicer::new(100); // small budget
-        let msgs: Vec<Value> = (0..20).map(|i| user(&format!("msg {}", i))).collect();
-        let opts = SliceOpts::recent().with_always_keep_last(2);
-        let out = slicer.slice(&msgs, None, opts);
-        // Last 2 must always be present.
-        assert!(out.contains(&msgs[18]));
-        assert!(out.contains(&msgs[19]));
+    fn tail_zero() {
+        assert!(slice_tail(&msgs(5), 0).is_empty());
     }
 
     #[test]
-    fn relevant_mode_scores_by_keyword() {
-        let slicer = ContextSlicer::new(10000);
-        let msgs = vec![
-            user("tell me about Python"),
-            user("tell me about Rust"),
-            user("what is the weather"),
-        ];
-        let opts = SliceOpts::relevant(&["rust"]);
-        let out = slicer.slice(&msgs, None, opts);
-        assert!(out.iter().any(|m| m["content"].as_str().unwrap().contains("Rust")));
+    fn head_basic() {
+        let out = slice_head(&msgs(10), 3);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0]["content"], 0);
     }
 
     #[test]
-    fn score_zero_with_no_keywords() {
-        let slicer = ContextSlicer::new(1000);
-        let s = slicer.score(&user("hello"), &[]);
-        assert_eq!(s, 0.0);
+    fn head_larger_than_input() {
+        let out = slice_head(&msgs(3), 10);
+        assert_eq!(out.len(), 3);
     }
 
     #[test]
-    fn score_one_when_all_keywords_match() {
-        let slicer = ContextSlicer::new(1000);
-        let kws: Vec<String> = vec!["rust".to_string(), "language".to_string()];
-        let s = slicer.score(&user("Rust is a language"), &kws);
-        assert_eq!(s, 1.0);
+    fn head_and_tail_basic() {
+        let out = slice_head_and_tail(&msgs(10), 2, 3);
+        assert_eq!(out.len(), 5);
+        assert_eq!(out[0]["content"], 0);
+        assert_eq!(out[4]["content"], 9);
     }
 
     #[test]
-    fn score_partial_match() {
-        let slicer = ContextSlicer::new(1000);
-        let kws: Vec<String> = vec!["rust".to_string(), "python".to_string()];
-        let s = slicer.score(&user("Rust is great"), &kws);
-        assert!((s - 0.5).abs() < 1e-6);
+    fn head_and_tail_overflow() {
+        // head+tail >= total returns all
+        let out = slice_head_and_tail(&msgs(5), 3, 3);
+        assert_eq!(out.len(), 5);
     }
 
     #[test]
-    fn empty_messages_returns_system_only() {
-        let slicer = ContextSlicer::new(1000);
-        let sys = json!("system");
-        let out = slicer.slice(&[], Some(&sys), SliceOpts::recent());
-        assert_eq!(out, vec![sys]);
+    fn slice_around_middle() {
+        let out = slice_around(&msgs(10), 5, 4);
+        assert_eq!(out.len(), 4);
     }
 
     #[test]
-    fn empty_messages_empty_system_returns_empty() {
-        let slicer = ContextSlicer::new(1000);
-        let out = slicer.slice(&[], None, SliceOpts::recent());
+    fn slice_around_at_end() {
+        let out = slice_around(&msgs(10), 9, 4);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out.last().unwrap()["content"], 9);
+    }
+
+    #[test]
+    fn slice_around_empty() {
+        let out = slice_around(&[], 0, 5);
         assert!(out.is_empty());
     }
 
     #[test]
-    fn budget_limits_messages() {
-        // Very small budget — should keep fewer messages.
-        let slicer = ContextSlicer::new(20);
-        let msgs: Vec<Value> = (0..50).map(|i| user(&format!("message number {}", i))).collect();
-        let out = slicer.slice(&msgs, None, SliceOpts::recent());
-        // Token count of result (rough) should be within budget.
-        let total: usize = out.iter().map(message_tokens).sum();
-        assert!(total <= 200, "total tokens {} exceeded budget * 10 guard", total);
+    fn stride_basic() {
+        let out = slice_stride(&msgs(9), 3);
+        assert_eq!(out.len(), 3); // indices 0, 3, 6
+        assert_eq!(out[0]["content"], 0);
+        assert_eq!(out[1]["content"], 3);
     }
 
     #[test]
-    fn always_keep_last_zero_still_works() {
-        let slicer = ContextSlicer::new(1000);
-        let msgs = vec![user("a"), user("b")];
-        let opts = SliceOpts::recent().with_always_keep_last(0);
-        let out = slicer.slice(&msgs, None, opts);
-        assert!(!out.is_empty());
+    fn stride_one_returns_all() {
+        let out = slice_stride(&msgs(5), 1);
+        assert_eq!(out.len(), 5);
     }
 
     #[test]
-    fn relevant_opts_sets_keywords() {
-        let opts = SliceOpts::relevant(&["hello", "world"]);
-        assert_eq!(opts.keywords.len(), 2);
-        assert_eq!(opts.mode, SliceMode::Relevant);
+    fn count_by_role() {
+        let msgs = vec![
+            json!({"role": "user", "content": "a"}),
+            json!({"role": "assistant", "content": "b"}),
+            json!({"role": "user", "content": "c"}),
+        ];
+        assert_eq!(super::count_by_role(&msgs, "user"), 2);
+        assert_eq!(super::count_by_role(&msgs, "assistant"), 1);
     }
 
     #[test]
-    fn approx_tokens_non_zero() {
-        assert!(approx_tokens("hello world") > 0);
+    fn head_and_tail_no_overlap_first() {
+        let out = slice_head_and_tail(&msgs(10), 2, 3);
+        // First 2: indices 0,1; last 3: indices 7,8,9
+        assert_eq!(out[0]["content"], 0);
+        assert_eq!(out[1]["content"], 1);
     }
 }
