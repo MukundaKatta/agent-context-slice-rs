@@ -1,0 +1,13 @@
+[package]
+name = "agent-context-slice"
+version = "0.1.0"
+edition = "2021"
+description = "Score and select the most relevant LLM messages for a context window"
+license = "MIT"
+repository = "https://github.com/MukundaKatta/agent-context-slice-rs"
+keywords = ["agent", "context", "llm", "relevance", "messages"]
+categories = ["api-bindings"]
+exclude = ["target/*", ".github/*", "*.log"]
+
+[dependencies]
+serde_json = "1"
